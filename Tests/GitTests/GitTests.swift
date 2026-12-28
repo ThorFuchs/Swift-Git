@@ -209,15 +209,22 @@ private func compare(_ fixture: Fixture, _ revision: String, at url: URL? = nil,
         let fixture = try Fixture.sample(), plain = fixture.folder
         #expect(throws: GitError.notARepository) { try GitRepository(at: plain) }
         #expect(throws: GitError.notARepository) { try GitRepository(at: plain.appendingPathComponent("missing")) }
-        try fixture.git(["config", "extensions.refStorage", "reftable"])
+        // As text, because Git itself refuses to work with such a configuration.
+        let config = fixture.url.appendingPathComponent(".git/config"), original = try String(contentsOf: config, encoding: .utf8)
+        try (original + "[extensions]\n\trefStorage = reftable\n").write(to: config, atomically: true, encoding: .utf8)
         #expect(throws: GitError.unsupported("the reference format \"reftable\"")) { try GitRepository(at: fixture.url) }
-        try fixture.git(["config", "--unset", "extensions.refStorage"])
-        try fixture.git(["config", "core.repositoryFormatVersion", "2"])
+        try (original + "[core]\n\trepositoryFormatVersion = 2\n").write(to: config, atomically: true, encoding: .utf8)
         #expect(throws: GitError.unsupported("the format version \"2\"")) { try GitRepository(at: fixture.url) }
-        // Git itself refuses to change it back.
-        let config = fixture.url.appendingPathComponent(".git/config")
-        try String(contentsOf: config, encoding: .utf8).replacingOccurrences(of: "= 2", with: "= 1").write(to: config, atomically: true, encoding: .utf8)
+        try original.write(to: config, atomically: true, encoding: .utf8)
         #expect(throws: Never.self) { try GitRepository(at: fixture.url) }
+    }
+
+    @Test("no permission doesn't look like a missing file", .disabled(if: getuid() == 0, "root may read everything"), arguments: ["HEAD", "config", "packed-refs"])
+    func permission(name: String) throws {
+        let fixture = try Fixture.sample()
+        try fixture.git(["gc", "-q"])
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: fixture.url.appendingPathComponent(".git/\(name)").path)
+        #expect(throws: GitError.unreadable("a file of the repository")) { try GitRepository(at: fixture.url).commit("main") }
     }
 
     @Test("an object that a partial clone lacks is named")

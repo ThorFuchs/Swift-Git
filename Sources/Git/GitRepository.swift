@@ -34,18 +34,18 @@ public final class GitRepository: Sendable {
             git = directory
         } else if !isDirectory.boolValue {
             // A linked worktree or a submodule.
-            guard let line = Self.text(git)?.split(separator: "\n").first, line.hasPrefix("gitdir: ") else { throw GitError.notARepository }
+            guard let line = try Self.text(git)?.split(separator: "\n").first, line.hasPrefix("gitdir: ") else { throw GitError.notARepository }
             git = Self.resolve(line.dropFirst(8), in: directory)
         }
-        guard Self.text(git.appendingPathComponent("HEAD")) != nil else { throw GitError.notARepository }
-        let common = Self.text(git.appendingPathComponent("commondir")).map { Self.resolve($0.trimmingCharacters(in: .newlines), in: git) } ?? git
-        guard let config = Self.text(common.appendingPathComponent("config")) else { throw GitError.notARepository }
+        guard try Self.text(git.appendingPathComponent("HEAD")) != nil else { throw GitError.notARepository }
+        let common = try Self.text(git.appendingPathComponent("commondir")).map { Self.resolve($0.trimmingCharacters(in: .newlines), in: git) } ?? git
+        guard let config = try Self.text(common.appendingPathComponent("config")) else { throw GitError.notARepository }
         format = try Self.format(config)
         gitDirectory = git; commonDirectory = common
 
         var directories = [common.appendingPathComponent("objects")], next = 0
         while next < directories.count {
-            let alternates = Self.text(directories[next].appendingPathComponent("info/alternates")) ?? ""
+            let alternates = try Self.text(directories[next].appendingPathComponent("info/alternates")) ?? ""
             for line in alternates.split(separator: "\n") where !line.hasPrefix("#") {
                 let other = Self.resolve(line, in: directories[next])
                 if !directories.contains(other) { directories.append(other) }
@@ -58,11 +58,18 @@ public final class GitRepository: Sendable {
             let folder = directory.appendingPathComponent("pack")
             guard files.fileExists(atPath: folder.path) else { return [] }
             guard let names = try? files.contentsOfDirectory(atPath: folder.path) else { throw GitError.unreadable("the directory of the packs") }
-            return try names.filter { $0.hasSuffix(".idx") }.sorted().map { try Pack(index: folder.appendingPathComponent($0), format) }
+            return try names.filter { $0.hasPrefix("pack-") && $0.hasSuffix(".idx") }.sorted().map { try Pack(index: folder.appendingPathComponent($0), format) }
         }
     }
 
-    private static func text(_ url: URL) -> String? { (try? Data(contentsOf: url)).map { String(decoding: $0, as: UTF8.self) } }
+    /// Nil if there is no such file. A file that the app may not read is an error and doesn't look like a missing one.
+    private static func data(_ url: URL) throws -> Data? {
+        do { return try Data(contentsOf: url, options: .mappedIfSafe) } catch CocoaError.fileReadNoPermission {
+            throw GitError.unreadable("a file of the repository")
+        } catch { return nil }
+    }
+
+    private static func text(_ url: URL) throws -> String? { try data(url).map { String(decoding: $0, as: UTF8.self) } }
 
     private static func resolve(_ path: some StringProtocol, in directory: URL) -> URL {
         (path.hasPrefix("/") ? URL(fileURLWithPath: String(path)) : directory.appendingPathComponent(String(path))).standardizedFileURL
@@ -124,13 +131,13 @@ public final class GitRepository: Sendable {
         guard depth <= 5, !name.utf8.contains(0), !parts.contains(where: { $0.isEmpty || $0.hasPrefix(".") }),
               name.hasPrefix("refs/") || name.utf8.allSatisfy({ (65...90).contains($0) || $0 == 95 }) else { return nil }
         for directory in [gitDirectory, commonDirectory] {
-            guard let text = Self.text(directory.appendingPathComponent(name))?.trimmingCharacters(in: .whitespacesAndNewlines) else { continue }
+            guard let text = try Self.text(directory.appendingPathComponent(name))?.trimmingCharacters(in: .whitespacesAndNewlines) else { continue }
             if text.hasPrefix("ref: ") { return try reference(String(text.dropFirst(5)), depth: depth + 1) }
             guard let id = ObjectID(text.prefix { !$0.isWhitespace }) else { throw GitError.damaged("the reference \(name.debugDescription)") }
             return id
         }
         let length = format.size * 2
-        for line in (Self.text(commonDirectory.appendingPathComponent("packed-refs")) ?? "").split(separator: "\n")
+        for line in try (Self.text(commonDirectory.appendingPathComponent("packed-refs")) ?? "").split(separator: "\n")
         where line.utf8.count > length + 1 && line.utf8.dropFirst(length + 1).elementsEqual(name.utf8) {
             return ObjectID(line.prefix(length))
         }
@@ -230,7 +237,7 @@ public final class GitRepository: Sendable {
         }
         let name = id.description, damaged = GitError.damaged("the object \(id)")
         for directory in objectDirectories {
-            guard let data = try? Data(contentsOf: directory.appendingPathComponent("\(name.prefix(2))/\(name.dropFirst(2))"), options: .mappedIfSafe) else { continue }
+            guard let data = try Self.data(directory.appendingPathComponent("\(name.prefix(2))/\(name.dropFirst(2))")) else { continue }
             return try data.withUnsafeBytes { packed in
                 let head = try inflatePrefix(packed, atMost: 64)
                 guard let end = head.firstIndex(of: 0) else { throw damaged }

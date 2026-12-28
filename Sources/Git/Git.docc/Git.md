@@ -32,7 +32,7 @@ filter. A file in Git LFS is a short pointer in the commit, and that pointer is 
 ### In the App Sandbox
 
 The app needs access to the folder of the repository. A linked worktree and a shared clone keep their data in another
-folder, to which the app needs access as well.
+folder, to which the app needs access as well. Without it, the error is ``GitError/unreadable(_:)``.
 
 ## Topics
 
