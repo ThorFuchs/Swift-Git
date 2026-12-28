@@ -2,7 +2,11 @@
 
 Reads files from a commit of a local Git repository, in Swift and without the `git` program. It never writes.
 
-**Status:** in development, no release yet. The API can still change.
+**Status:** early. Before 1.0, a minor version can change the API. See the [changelog](CHANGELOG.md).
+
+```swift
+.package(url: "https://github.com/ThorFuchs/Swift-Git.git", from: "0.1.0")
+```
 
 ```swift
 import Git
@@ -45,6 +49,8 @@ bash Scripts/make-fixtures.sh   # makes the repositories in Tests/GitTests/Fixtu
 ```
 
 Requires Swift 6.4, macOS 15 or iOS 18, or Linux with `zlib1g-dev`. The only dependency is the system's zlib. The tests need `git`; on iOS only the fixtures are read.
+
+To release, merge a pull request that changes `VERSION` and adds the section to `CHANGELOG.md`. The workflow *Release* then creates the tag and the GitHub release.
 
 ## License
 
