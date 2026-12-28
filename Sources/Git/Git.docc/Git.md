@@ -22,6 +22,9 @@ for file in try repository.files(of: commit, in: "content") where file.kind == .
 Nothing is written, and nothing that a repository configures is run. Every object is compared with its name, so damage
 is an error and never different content.
 
+A commit can be named in the ways that people know from Git: by a branch or tag, by the first digits of its name, or from
+there with `~` and `^`, such as `v1~2`. See ``GitRepository/commit(_:)``.
+
 A branch moves on. To follow one, make a new ``GitRepository`` and compare the ``GitCommit/id`` with the last one.
 
 ### What the bytes are
