@@ -27,10 +27,12 @@ func names() {
     #expect(ObjectID("g" + name.dropFirst()) == nil)
 }
 
+private func fixtureFolder(_ name: String) throws -> URL { try #require(Bundle.module.resourceURL).appendingPathComponent("Fixtures/\(name)") }
+
 /// A repository that comes with the tests, so that iOS, which has no `git`, reads one as well.
-@Test("reads the packed fixture", arguments: ["sha1", "sha256"])
+@Test("reads the packed fixture", arguments: ["sha1", "sha256", "sha1-reftable", "sha256-reftable"])
 func fixture(format: String) throws {
-    let folder = try #require(Bundle.module.resourceURL).appendingPathComponent("Fixtures/\(format)")
+    let folder = try fixtureFolder(format)
     let repository = try GitRepository(at: folder), old = try repository.commit("v1"), new = try repository.commit("main")
     #expect(try repository.commit("HEAD") == new)
     #expect(try repository.files(of: new).map(\.path) == ["content/posts/hello.md", "numbers.txt"])
@@ -41,6 +43,96 @@ func fixture(format: String) throws {
     let numbers = (1...2_000).map { "\($0)\n" }.joined()
     #expect(try text(old, 1) == numbers)
     #expect(try text(new, 1) == numbers + "end\n")
+
+    #expect(try repository.commit("main~1") == old)
+    #expect(try repository.commit(String(old.id.description.prefix(7))) == old)
+}
+
+@Suite struct ReftableTests {
+    @Test("the newest table decides, and any name of a large table is found", arguments: ["sha1", "sha256"])
+    func stack(format: String) throws {
+        let repository = try GitRepository(at: fixtureFolder(format + "-reftable")), old = try repository.commit("v1"), new = try repository.commit("main")
+        for number in 1_000..<1_300 where number != 1_200 {
+            #expect(try repository.commit("topic/\(number)") == (number == 1_100 ? new : old))
+        }
+        #expect(try repository.commit("alias") == new)
+        for name in ["topic/1200", "topic/0999", "topic/1300", "topic/11000", "topic/110", "topic", "a", "zzz", "ORIG_HEAD"] {
+            #expect(throws: GitError.unknownRevision(name)) { try repository.commit(name) }
+        }
+    }
+
+    private func table(_ format: ObjectFormat) throws -> [UInt8] {
+        let folder = try fixtureFolder("\(format)-reftable/reftable")
+        let name = try #require(try FileManager.default.contentsOfDirectory(atPath: folder.path).first { $0.hasPrefix("0x000000000001-") })
+        return try Array(Data(contentsOf: folder.appendingPathComponent(name)))
+    }
+
+    /// The other writers of this format need not align the blocks.
+    @Test("blocks without padding", arguments: [ObjectFormat.sha1, .sha256])
+    func unaligned(format: ObjectFormat) throws {
+        let whole = try table(format), size = 4_096, header = format == .sha1 ? 24 : 28, footer = whole.count - header - 44
+        var short: [UInt8] = [], names = 0
+        for start in stride(from: 0, to: footer, by: size) {
+            let type = start == 0 ? header : start
+            guard whole[type] == UInt8(ascii: "r") else { break }
+            let length = Int(whole[type + 1]) << 16 | Int(whole[type + 2]) << 8 | Int(whole[type + 3])
+            #expect(length < size)
+            short += whole[start..<(start + length)]
+            names += 1
+        }
+        #expect(names > 1)
+        short += whole[footer...]
+        let end = short.count - header - 44
+        for start in [0, end] { short.replaceSubrange((start + 5)..<(start + 8), with: [0, 0, 0]) }
+        let sum = crc(short[end..<(short.count - 4)])
+        short.replaceSubrange((short.count - 4)..., with: [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: sum >> $0) })
+
+        let expected = try Reftable(Data(whole), format), actual = try Reftable(Data(short), format)
+        for name in ["HEAD", "refs/heads/main", "refs/tags/v1", "refs/none"] + (1_000..<1_301).map({ "refs/heads/topic/\($0)" }) {
+            #expect(try actual.record(Array(name.utf8)) == expected.record(Array(name.utf8)))
+        }
+        #expect(try actual.record(Array("refs/heads/topic/1299".utf8)) != nil)
+    }
+
+    private func crc(_ bytes: ArraySlice<UInt8>) -> UInt32 {
+        ~bytes.reduce(~0) { sum, byte in (0..<8).reduce(sum ^ UInt32(byte)) { value, _ in value >> 1 ^ (value & 1) * 0xedb8_8320 } }
+    }
+
+    @Test("no damaged table crashes", arguments: [ObjectFormat.sha1, .sha256])
+    func damage(format: ObjectFormat) throws {
+        let whole = try table(format), names = ["HEAD", "refs/heads/main", "refs/heads/topic/1150", "refs/tags/v1", "refs/z"].map { Array($0.utf8) }
+        let ends = (format == .sha1 ? 24 : 28) + 44
+        for at in whole.indices {
+            for value in [whole[at] ^ 1, 0xff] where value != whole[at] {
+                var bytes = whole
+                bytes[at] = value
+                do {
+                    let table = try Reftable(Data(bytes), format)
+                    // Only the footer has a checksum. It covers the header.
+                    #expect(at >= ends - 44 && at < whole.count - ends)
+                    for name in names { _ = try table.record(name) }
+                } catch is GitError {}
+            }
+        }
+        for length in stride(from: 0, to: whole.count, by: 7) { #expect(throws: GitError.self) { try Reftable(Data(whole.prefix(length)), format) } }
+        #expect(throws: GitError.self) { try Reftable(Data(whole), format == .sha1 ? .sha256 : .sha1) }
+    }
+
+    @Test("a list that names a missing table, or a file elsewhere")
+    func list() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("swift-git-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let damaged = GitError.damaged("the list of the reference tables")
+        #expect(throws: damaged) { try ReftableStack.reference("HEAD", in: folder, .sha1) }
+        for list in ["missing.ref\n", "../table.ref\n"] {
+            try Data(list.utf8).write(to: folder.appendingPathComponent("tables.list"))
+            #expect(throws: damaged) { try ReftableStack.reference("HEAD", in: folder, .sha1) }
+        }
+        // Every reference was deleted.
+        try Data().write(to: folder.appendingPathComponent("tables.list"))
+        #expect(try ReftableStack.reference("HEAD", in: folder, .sha1) == nil)
+    }
 }
 
 #if os(macOS) || os(Linux)
@@ -56,7 +148,10 @@ final class Fixture {
     }
     deinit { try? FileManager.default.removeItem(at: folder) }
 
-    @discardableResult func git(_ arguments: [String], in directory: URL? = nil) throws -> String {
+    /// Whether the installed `git` can make repositories with reference tables. The fixtures have them in any case.
+    static let hasReftable = (try? Fixture("--ref-format=reftable")) != nil
+
+    @discardableResult func git(_ arguments: [String], in directory: URL? = nil, input: String = "") throws -> String {
         let process = Process(), pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always"] + arguments
@@ -64,6 +159,10 @@ final class Fixture {
         process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("GIT_") }
             .merging(["GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"]) { $1 }
         process.standardOutput = pipe
+        // As a file, so that a long input cannot wait for a full pipe.
+        let file = folder.appendingPathComponent("input")
+        try Data(input.utf8).write(to: file)
+        process.standardInput = try FileHandle(forReadingFrom: file)
         try process.run()
         let output = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
@@ -126,9 +225,9 @@ private func compare(_ fixture: Fixture, _ revision: String, at url: URL? = nil,
         try compare(fixture, "v1")
     }
 
-    @Test("worktrees, bare, shallow and shared clones")
-    func layouts() throws {
-        let fixture = try Fixture.sample(), other = { fixture.folder.appendingPathComponent($0) }
+    @Test("worktrees, bare, shallow and shared clones", arguments: Fixture.hasReftable ? ["files", "reftable"] : ["files"])
+    func layouts(references: String) throws {
+        let fixture = try references == "files" ? Fixture.sample() : Fixture.sample("--ref-format=reftable"), other = { fixture.folder.appendingPathComponent($0) }
         try fixture.git(["worktree", "add", "-q", "-b", "side", other("worktree").path, "v1"])
         try fixture.git(["clone", "-q", "--bare", ".", other("bare").path])
         try fixture.git(["clone", "-q", "--shared", ".", other("shared").path])
@@ -137,6 +236,10 @@ private func compare(_ fixture: Fixture, _ revision: String, at url: URL? = nil,
         try compare(fixture, "main", at: other("worktree"))
         try compare(fixture, "origin/main", at: other("shared"))
         #expect(try GitRepository(at: other("worktree")).commit("HEAD") == GitRepository(at: fixture.url).commit("v1"))
+        // Only the worktree itself has this one.
+        try fixture.git(["update-ref", "refs/bisect/bad", "main"], in: other("worktree"))
+        try compare(fixture, "refs/bisect/bad", at: other("worktree"))
+        #expect(throws: GitError.unknownRevision("refs/bisect/bad")) { try GitRepository(at: fixture.url).commit("refs/bisect/bad") }
     }
 
     @Test("the files of a directory, with paths relative to it")
@@ -162,6 +265,108 @@ private func compare(_ fixture: Fixture, _ revision: String, at url: URL? = nil,
         try compare(fixture, "main")
     }
 
+    @Test("references in tables, while Git adds and merges them", .enabled(if: Fixture.hasReftable))
+    func tables() throws {
+        let fixture = try Fixture.sample("--ref-format=reftable"), old = try fixture.git(["rev-parse", "main~1"]), new = try fixture.git(["rev-parse", "main"])
+        let repository = try GitRepository(at: fixture.url)
+        for blockSize in [512, 4_096, 70_000] {
+            try fixture.git(["config", "reftable.blockSize", "\(blockSize)"])
+            try fixture.git(["update-ref", "--stdin"], input: (0..<500).map { "update refs/heads/some/longer/name/\($0 * 7_919 % 1_000) \(old)\n" }.joined())
+            for step in 0..<12 {
+                try fixture.git(["update-ref", "refs/heads/some/longer/name/\(step * 7_919 % 1_000)", new])
+                if step == 6 { try fixture.git(["update-ref", "-d", "refs/heads/some/longer/name/0"]) }
+                if step == 9 { try fixture.git(["pack-refs", "--all"]) }
+                let expected = Dictionary(uniqueKeysWithValues: try fixture.git(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"])
+                    .split(separator: "\n").map { line in let parts = line.split(separator: " "); return (String(parts[0]), String(parts[1])) })
+                #expect(expected.count >= 500)
+                for number in stride(from: step, to: 1_000, by: 5) {
+                    let name = "refs/heads/some/longer/name/\(number)"
+                    #expect(expected[name] == ((try? repository.commit(name))?.id.description))
+                }
+            }
+        }
+        try compare(fixture, "HEAD")
+        try compare(fixture, "v1")
+        try fixture.git(["checkout", "-q", "--detach", "v1"])
+        try compare(fixture, "HEAD")
+        try fixture.git(["fetch", "-q", ".", "main"])
+        try compare(fixture, "FETCH_HEAD")
+    }
+
+    @Test("what comes before a commit")
+    func ancestors() throws {
+        let fixture = try Fixture.sample()
+        try fixture.git(["checkout", "-q", "-b", "side", "v1"])
+        for text in ["a", "b"] { try fixture.write(text, to: "side.txt"); try fixture.commit(text) }
+        try fixture.git(["checkout", "-q", "main"])
+        try fixture.git(["merge", "-q", "--no-ff", "-m", "merge", "side"])
+        try fixture.git(["tag", "-a", "v2", "-m", "two"])
+        try fixture.git(["tag", "-a", "again", "-m", "a tag of a tag", "v2"])
+        let repository = try GitRepository(at: fixture.url), short = try String(fixture.git(["rev-parse", "main"]).prefix(9))
+        for end in ["", "~", "~0", "~1", "~2", "^", "^0", "^1", "^2", "^^", "^2^", "^2~1", "^2~2", "^2~", "~1^1", "^{commit}", "^{}", "^{commit}~1", "^2^{}^", "~~", "~01"] {
+            for start in ["main", "HEAD", "@", "v2", "again", "refs/heads/main", short] {
+                #expect(try repository.commit(start + end).id.description == fixture.git(["rev-parse", start + end + "^{commit}"]), "\(start + end)")
+            }
+        }
+        for end in ["~3", "^3", "~1^2", "^2~3", "~4294967297", "~99999999999999999999", "^{tree}", "^{/two}", "^-", "^!", "^@", "@{0}", "~1:large.txt", "~x"] {
+            #expect(throws: GitError.unknownRevision("main" + end)) { try repository.commit("main" + end) }
+        }
+        let shallow = fixture.folder.appendingPathComponent("shallow")
+        try fixture.git(["clone", "-q", "--depth", "1", fixture.url.absoluteString, shallow.path])
+        #expect(throws: GitError.missingObject(try repository.commit("main~1").id)) { try GitRepository(at: shallow).commit("main~1") }
+    }
+
+    @Test("shortened names", arguments: ["sha1", "sha256"])
+    func abbreviations(format: String) throws {
+        let fixture = try Fixture("--object-format=\(format)")
+        // Enough commits that some share their first digits, with trees and files between them.
+        try fixture.git(["fast-import", "--quiet"], input: (0..<2_000).map { "commit refs/heads/main\ncommitter Test <test@example.com> \($0) +0000\ndata 0\nM 644 inline file\ndata <<END\n\($0)\nEND\n\n" }.joined())
+        let names = try fixture.git(["rev-list", "main"]).split(separator: "\n").map(String.init)
+        func check() throws -> Int {
+            let repository = try GitRepository(at: fixture.url)
+            var ambiguous = 0
+            for length in [4, 5] {
+                for (short, same) in Dictionary(grouping: names, by: { String($0.prefix(length)) }).sorted(by: { $0.key < $1.key }) where same.count > 1 || same[0] < "3" {
+                    if same.count == 1 { #expect(try repository.commit(short).id.description == same[0]); continue }
+                    ambiguous += 1
+                    #expect(throws: GitError.ambiguousName(short)) { try repository.commit(short) }
+                }
+            }
+            #expect(try repository.commit(names[7].prefix(12).uppercased() + "~2").id.description == names[9])
+            #expect(try repository.commit(String(names[7].dropLast())).id.description == names[7])
+            #expect(throws: GitError.unknownRevision(String(names[7].prefix(3)))) { try repository.commit(String(names[7].prefix(3))) }
+            #expect(throws: GitError.unknownRevision(names[7] + "0")) { try repository.commit(names[7] + "0") }
+            return ambiguous
+        }
+        let packed = try check()
+        #expect(packed > 0)
+        // The same as loose objects.
+        let folder = fixture.url.appendingPathComponent(".git/objects/pack"), packs = fixture.folder.appendingPathComponent("packs")
+        try FileManager.default.moveItem(at: folder, to: packs)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for pack in try FileManager.default.contentsOfDirectory(atPath: packs.path) where pack.hasSuffix(".pack") {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = ["git", "unpack-objects", "-q"]
+            process.currentDirectoryURL = fixture.url
+            process.standardInput = try FileHandle(forReadingFrom: packs.appendingPathComponent(pack))
+            try process.run()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+        }
+        #expect(try GitRepository(at: fixture.url).commit("main").id.description == names[0])
+        #expect(try check() == packed)
+        // A reference wins.
+        let short = String(names[0].prefix(6))
+        try fixture.git(["branch", short, "main~5"])
+        #expect(try GitRepository(at: fixture.url).commit(short).id.description == names[5])
+        // Files and directories have names as well.
+        for object in ["main:file", "main^{tree}"] {
+            let name = try String(fixture.git(["rev-parse", object]).prefix(16))
+            #expect(throws: GitError.unknownRevision(name)) { try GitRepository(at: fixture.url).commit(name) }
+        }
+    }
+
     @Test("a tag wins over a branch of the same name")
     func precedence() throws {
         let fixture = try Fixture.sample()
@@ -185,7 +390,7 @@ private func compare(_ fixture: Fixture, _ revision: String, at url: URL? = nil,
         #expect(throws: GitError.missingObject(files[1].id)) { try repository.contents(of: files[1]) }
     }
 
-    @Test("names that are no revision", arguments: ["", "missing", "HEAD~1", "../config", "refs/../HEAD", "config", "refs/heads", "/etc/passwd", "main\0"])
+    @Test("names that are no revision", arguments: ["", "missing", "HEAD~2", "~1", "^", "@@", "../config", "refs/../HEAD", "config", "refs/heads", "/etc/passwd", "main\0"])
     func unknown(name: String) throws {
         let fixture = try Fixture.sample()
         #expect(throws: GitError.unknownRevision(name)) { try GitRepository(at: fixture.url).commit(name) }
@@ -211,8 +416,10 @@ private func compare(_ fixture: Fixture, _ revision: String, at url: URL? = nil,
         #expect(throws: GitError.notARepository) { try GitRepository(at: plain.appendingPathComponent("missing")) }
         // As text, because Git itself refuses to work with such a configuration.
         let config = fixture.url.appendingPathComponent(".git/config"), original = try String(contentsOf: config, encoding: .utf8)
-        try (original + "[extensions]\n\trefStorage = reftable\n").write(to: config, atomically: true, encoding: .utf8)
-        #expect(throws: GitError.unsupported("the reference format \"reftable\"")) { try GitRepository(at: fixture.url) }
+        for (value, message) in [("new", "the reference format \"new\""), ("reftable:///home/me/references", "references in another directory")] {
+            try (original + "[extensions]\n\trefStorage = \(value)\n").write(to: config, atomically: true, encoding: .utf8)
+            #expect(throws: GitError.unsupported(message)) { try GitRepository(at: fixture.url) }
+        }
         try (original + "[core]\n\trepositoryFormatVersion = 2\n").write(to: config, atomically: true, encoding: .utf8)
         #expect(throws: GitError.unsupported("the format version \"2\"")) { try GitRepository(at: fixture.url) }
         try original.write(to: config, atomically: true, encoding: .utf8)

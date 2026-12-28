@@ -22,7 +22,7 @@ import Synchronization
 /// An instance sees the packs that existed when it was made. After a fetch or `git gc`, make a new one.
 public final class GitRepository: Sendable {
     private let gitDirectory: URL, commonDirectory: URL
-    private let objectDirectories: [URL], packs: [Pack], format: ObjectFormat
+    private let objectDirectories: [URL], packs: [Pack], format: ObjectFormat, hasReftable: Bool
     private let bases = Mutex(Bases())
 
     /// Opens the repository of a working directory, a linked worktree or a bare repository. `directory` has to be its
@@ -40,7 +40,7 @@ public final class GitRepository: Sendable {
         guard try Self.text(git.appendingPathComponent("HEAD")) != nil else { throw GitError.notARepository }
         let common = try Self.text(git.appendingPathComponent("commondir")).map { Self.resolve($0.trimmingCharacters(in: .newlines), in: git) } ?? git
         guard let config = try Self.text(common.appendingPathComponent("config")) else { throw GitError.notARepository }
-        format = try Self.format(config)
+        (format, hasReftable) = try Self.format(config)
         gitDirectory = git; commonDirectory = common
 
         var directories = [common.appendingPathComponent("objects")], next = 0
@@ -63,7 +63,7 @@ public final class GitRepository: Sendable {
     }
 
     /// Nil if there is no such file. A file that the app may not read is an error and doesn't look like a missing one.
-    private static func data(_ url: URL) throws -> Data? {
+    static func data(_ url: URL) throws -> Data? {
         do { return try Data(contentsOf: url, options: .mappedIfSafe) } catch CocoaError.fileReadNoPermission {
             throw GitError.unreadable("a file of the repository")
         } catch { return nil }
@@ -76,8 +76,8 @@ public final class GitRepository: Sendable {
     }
 
     /// Like Git, refuses a repository with an extension that it doesn't know.
-    private static func format(_ config: String) throws -> ObjectFormat {
-        var format = ObjectFormat.sha1, section = ""
+    private static func format(_ config: String) throws -> (ObjectFormat, hasReftable: Bool) {
+        var format = ObjectFormat.sha1, hasReftable = false, section = ""
         for line in config.split(whereSeparator: \.isNewline).map({ $0.trimmingCharacters(in: .whitespaces).lowercased() }) {
             if line.hasPrefix("[") { section = String(line.prefix { $0 != "]" }.dropFirst()); continue }
             guard let first = line.first, first != "#", first != ";" else { continue }
@@ -88,48 +88,121 @@ public final class GitRepository: Sendable {
             }
             guard section == "extensions" else { continue }
             switch (parts[0], value) {
-            case ("objectformat", "sha1"), ("refstorage", "files"): break
+            case ("objectformat", "sha1"), ("objectstorage", "files"): break
+            case ("refstorage", "files"), ("refstorage", "reftable"): hasReftable = value == "reftable"
             case ("objectformat", "sha256"): format = .sha256
-            case ("noop", _), ("partialclone", _), ("preciousobjects", _), ("worktreeconfig", _), ("relativeworktrees", _), ("compatobjectformat", _): break
+            case ("noop", _), ("partialclone", _), ("preciousobjects", _), ("worktreeconfig", _), ("relativeworktrees", _), ("compatobjectformat", _), ("submodulepathconfig", _): break
+            // Without the path, which may be an absolute one.
+            case ("refstorage", let value) where value.contains("://"): throw GitError.unsupported("references in another directory")
             case ("refstorage", let value): throw GitError.unsupported("the reference format \(value.debugDescription)")
             case (let name, _): throw GitError.unsupported("the extension \(name.debugDescription)")
             }
         }
-        return format
+        return (format, hasReftable)
     }
 
     // MARK: Commits
 
-    /// The commit behind `HEAD`, a branch, a tag, a full reference name or a full object name.
+    /// The commit behind `HEAD` or `@`, a branch, a tag, a full reference name or the name of an object.
     ///
-    /// If a tag and a branch have the same name, the tag wins, as in Git. Abbreviated object names and expressions such
-    /// as `main~1` are not supported.
+    /// The name of an object can be shortened to its first digits, at least four. If several commits start with them,
+    /// the error is ``GitError/ambiguousName(_:)``. Other objects don't count, except tags that lead to a commit.
+    ///
+    /// These endings lead on from there, and can follow each other, as in `v1~2^2`:
+    ///
+    /// - `~3` is the third commit before it, always by the first parent. `~` is `~1`.
+    /// - `^2` is the second parent of a merge. `^` is `^1`, and `^0` is the commit itself.
+    /// - `^{commit}` and `^{}` are the commit itself.
+    ///
+    /// Git's other expressions, such as `main@{1}` or `:/text`, are not supported. If a tag and a branch have the same
+    /// name, the tag wins, and both win over a shortened name, as in Git.
+    ///
+    /// Throws `CancellationError` if the task is cancelled.
     public func commit(_ name: String) throws -> GitCommit {
-        var id = ObjectID(name)
-        for candidate in [name, "refs/" + name, "refs/tags/" + name, "refs/heads/" + name, "refs/remotes/" + name] where id == nil {
-            id = try reference(candidate)
+        let unknown = GitError.unknownRevision(name)
+        guard let (start, steps) = Self.steps(name) else { throw unknown }
+        var id = ObjectID(start).flatMap { $0.format == format ? $0 : nil }
+        for candidate in [start == "@" ? "HEAD" : start, "refs/" + start, "refs/tags/" + start, "refs/heads/" + start, "refs/remotes/" + start] where id == nil {
+            id = try reference(String(candidate))
         }
-        guard var id, id.format == format else { throw GitError.unknownRevision(name) }
-        // A tag can point to another tag.
-        for _ in 0..<10 {
-            let (kind, bytes) = try object(id, atMost: 1 << 20)
-            switch kind {
-            case .commit:
-                guard let tree = header("tree", of: bytes) else { throw GitError.damaged("the object \(id)") }
-                return GitCommit(id: id, tree: tree)
-            case .tag:
-                guard let target = header("object", of: bytes) else { throw GitError.damaged("the object \(id)") }
-                id = target
-            case .tree, .blob: throw GitError.unknownRevision(name)
+        if id == nil { id = try abbreviated(start) }
+        guard let id, var (commit, parents) = try peel(id) else { throw unknown }
+        for step in steps {
+            let (count, parent) = switch step { case .back(let count): (count, 1); case .parent(let number): (min(number, 1), number) }
+            for _ in 0..<count {
+                try Task.checkCancellation()
+                guard parent <= parents.count else { throw unknown }
+                guard let next = try peel(parents[parent - 1]) else { throw GitError.damaged("the object \(commit.id)") }
+                (commit, parents) = next
             }
         }
-        throw GitError.unknownRevision(name)
+        return commit
+    }
+
+    private enum Step { case back(Int), parent(Int) }
+
+    /// Splits off the endings. No reference has a `~` or `^` in its name. Nil if a number is too large for any history.
+    private static func steps(_ name: String) -> (Substring, [Step])? {
+        var rest = name[...], steps: [Step] = []
+        while true {
+            if let end = ["^{commit}", "^{}"].first(where: rest.hasSuffix) { rest = rest.dropLast(end.count); continue }
+            let digits = rest.reversed().prefix { ("0"..."9").contains($0) }.count, start = rest.dropLast(digits)
+            guard let sign = start.last, sign == "~" || sign == "^" else { return (rest, steps.reversed()) }
+            guard let number = digits == 0 ? 1 : Int32(rest.suffix(digits)).map(Int.init) else { return nil }
+            steps.append(sign == "~" ? .back(number) : .parent(number))
+            rest = start.dropLast()
+        }
+    }
+
+    /// Follows tags. Nil if they lead to something else than a commit.
+    private func peel(_ start: ObjectID) throws -> (GitCommit, parents: [ObjectID])? {
+        var id = start
+        // A tag can point to another tag.
+        for _ in 0..<10 {
+            // Without reading a large file, only to find that it is no commit.
+            guard let kind = try kind(of: id) else { throw GitError.missingObject(id) }
+            guard kind == .commit || kind == .tag else { return nil }
+            let bytes = try object(id, atMost: 1 << 20).1
+            guard let next = headers(kind == .commit ? "tree" : "object", of: bytes).first else { throw GitError.damaged("the object \(id)") }
+            if kind == .commit { return (GitCommit(id: id, tree: next), headers("parent", of: bytes)) }
+            id = next
+        }
+        return nil
+    }
+
+    private func abbreviated(_ name: Substring) throws -> ObjectID? {
+        guard let prefix = ObjectPrefix(name, format) else { return nil }
+        var candidates = Set(packs.flatMap { $0.objects(startingWith: prefix) })
+        for directory in objectDirectories {
+            let folder = directory.appendingPathComponent(String(prefix.digits.prefix(2)))
+            do {
+                for file in try FileManager.default.contentsOfDirectory(atPath: folder.path) {
+                    if let id = ObjectID(prefix.digits.prefix(2) + file), id.format == format, prefix.matches(id) { candidates.insert(id) }
+                }
+            } catch CocoaError.fileReadNoPermission { throw GitError.unreadable("a directory of the repository") } catch {}
+        }
+        var found: ObjectID?
+        for id in candidates where try peel(id) != nil {
+            guard found == nil else { throw GitError.ambiguousName(String(name)) }
+            found = id
+        }
+        return found
     }
 
     private func reference(_ name: String, depth: Int = 0) throws -> ObjectID? {
         let parts = name.split(separator: "/", omittingEmptySubsequences: false)
         guard depth <= 5, !name.utf8.contains(0), !parts.contains(where: { $0.isEmpty || $0.hasPrefix(".") }),
               name.hasPrefix("refs/") || name.utf8.allSatisfy({ (65...90).contains($0) || $0 == 95 }) else { return nil }
+        // These two are always files.
+        if hasReftable, !["FETCH_HEAD", "MERGE_HEAD"].contains(name) {
+            // A linked worktree has tables of its own for what concerns only itself.
+            let isOwn = !name.hasPrefix("refs/") || ["refs/worktree/", "refs/bisect/", "refs/rewritten/"].contains(where: name.hasPrefix)
+            switch try ReftableStack.reference(name, in: (isOwn ? gitDirectory : commonDirectory).appendingPathComponent("reftable"), format) {
+            case .id(let id): return id
+            case .symbolic(let target): return try reference(target, depth: depth + 1)
+            case nil: return nil
+            }
+        }
         for directory in [gitDirectory, commonDirectory] {
             guard let text = try Self.text(directory.appendingPathComponent(name))?.trimmingCharacters(in: .whitespacesAndNewlines) else { continue }
             if text.hasPrefix("ref: ") { return try reference(String(text.dropFirst(5)), depth: depth + 1) }
@@ -144,12 +217,10 @@ public final class GitRepository: Sendable {
         return nil
     }
 
-    private func header(_ key: String, of bytes: [UInt8]) -> ObjectID? {
-        for line in bytes.split(separator: 10, omittingEmptySubsequences: false) {
-            if line.isEmpty { return nil }
-            if line.starts(with: Array("\(key) ".utf8)) { return ObjectID(String(decoding: line.dropFirst(key.utf8.count + 1), as: UTF8.self)) }
-        }
-        return nil
+    private func headers(_ key: String, of bytes: [UInt8]) -> [ObjectID] {
+        let start = Array("\(key) ".utf8)
+        return bytes.split(separator: 10, omittingEmptySubsequences: false).prefix { !$0.isEmpty }
+            .filter { $0.starts(with: start) }.compactMap { ObjectID(String(decoding: $0.dropFirst(start.count), as: UTF8.self)) }
     }
 
     // MARK: Files
@@ -235,19 +306,38 @@ public final class GitRepository: Sendable {
         for (number, pack) in packs.enumerated() {
             if let offset = try pack.offset(of: id) { return try unpack(number, offset, atMost: maximum) }
         }
-        let name = id.description, damaged = GitError.damaged("the object \(id)")
+        let name = id.description
         for directory in objectDirectories {
             guard let data = try Self.data(directory.appendingPathComponent("\(name.prefix(2))/\(name.dropFirst(2))")) else { continue }
             return try data.withUnsafeBytes { packed in
-                let head = try inflatePrefix(packed, atMost: 64)
-                guard let end = head.firstIndex(of: 0) else { throw damaged }
-                let parts = String(decoding: head[..<end], as: UTF8.self).split(separator: " ")
-                guard parts.count == 2, let kind = ObjectKind(name: parts[0]), let size = Int(parts[1]), size >= 0 else { throw damaged }
+                let (kind, size, start) = try Self.head(packed, of: id)
                 guard size <= min(maximum, Int(UInt32.max) / 2) else { throw GitError.tooLarge("an object") }
-                return (kind, Array(try inflate(packed, size: end + 1 + size)[(end + 1)...]))
+                return (kind, Array(try inflate(packed, size: start + size)[start...]))
             }
         }
         return nil
+    }
+
+    /// Without unpacking the object. Nil if the repository doesn't have it.
+    private func kind(of id: ObjectID) throws -> ObjectKind? {
+        for pack in packs {
+            if let offset = try pack.offset(of: id) { return try pack.kind(at: offset) }
+        }
+        let name = id.description
+        for directory in objectDirectories {
+            guard let data = try Self.data(directory.appendingPathComponent("\(name.prefix(2))/\(name.dropFirst(2))")) else { continue }
+            return try data.withUnsafeBytes { try Self.head($0, of: id).kind }
+        }
+        return nil
+    }
+
+    /// The first bytes of a loose object, and where its content starts.
+    private static func head(_ packed: UnsafeRawBufferPointer, of id: ObjectID) throws -> (kind: ObjectKind, size: Int, start: Int) {
+        let head = try inflatePrefix(packed, atMost: 64)
+        guard let end = head.firstIndex(of: 0) else { throw GitError.damaged("the object \(id)") }
+        let parts = String(decoding: head[..<end], as: UTF8.self).split(separator: " ")
+        guard parts.count == 2, let kind = ObjectKind(name: parts[0]), let size = Int(parts[1]), size >= 0 else { throw GitError.damaged("the object \(id)") }
+        return (kind, size, end + 1)
     }
 
     /// A pack stores many objects as a difference to another one, often over many steps.
@@ -267,12 +357,7 @@ public final class GitRepository: Sendable {
             case .delta(let base, let bytes):
                 deltas.append((offset, bytes))
                 guard deltas.count <= 4_096 else { throw GitError.damaged("a pack") }
-                switch base {
-                case .offset(let other): offset = other
-                case .id(let id):
-                    guard let other = try pack.offset(of: id) else { throw GitError.damaged("a pack") }
-                    offset = other
-                }
+                offset = try pack.offset(of: base)
             }
         }
         for delta in deltas.reversed() {

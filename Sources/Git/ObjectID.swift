@@ -36,6 +36,23 @@ public struct ObjectID: Hashable, Sendable, CustomStringConvertible {
     }
 }
 
+/// The first digits of a name.
+struct ObjectPrefix {
+    /// In lower case.
+    let digits: String
+    /// The smallest name that starts with them.
+    let first: ObjectID
+
+    /// Like Git, accepts no less than four digits.
+    init?(_ digits: some StringProtocol, _ format: ObjectFormat) {
+        guard digits.utf8.count >= 4, digits.utf8.count <= format.size * 2,
+              let first = ObjectID(digits + String(repeating: "0", count: format.size * 2 - digits.utf8.count)) else { return nil }
+        self.digits = digits.lowercased(); self.first = first
+    }
+
+    func matches(_ id: ObjectID) -> Bool { id.description.hasPrefix(digits) }
+}
+
 /// How a repository names its objects.
 enum ObjectFormat: Hashable, Sendable, CaseIterable {
     case sha1, sha256
