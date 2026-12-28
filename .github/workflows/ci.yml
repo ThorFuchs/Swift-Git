@@ -31,18 +31,17 @@ jobs:
         run: bash Scripts/build-docs.sh
 
   macos:
-    name: macOS and iOS build
-    # The project's own Mac. It has to be registered for this repository. Before the repository becomes public, change
-    # this to the hosted `xcode-27`: a public pull request must not run on the project's Mac.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, macOS, ARM64, xcode27]
-    timeout-minutes: 30
+    name: macOS and iOS
+    runs-on: xcode-27
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - run: xcodebuild -version && swift --version && git --version
       - name: Tests
-        run: swift test --scratch-path "$RUNNER_TEMP/build"
+        run: swift test
+      - name: Tests on an iPhone simulator
+        run: bash Scripts/test-ios-simulator.sh
       - name: Build for iOS devices
         run: xcodebuild -scheme Swift-Git -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/ios" build -quiet

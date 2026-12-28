@@ -34,7 +34,7 @@ All limits are finite, see the parameters named `maximum`.
 
 ## Use it for something else
 
-For repositories on GitHub without a clone, use [Swift-GitHub](https://github.com/ThorFuchs/swift-github).
+For repositories on GitHub without a clone, use [Swift-GitHub](https://github.com/ThorFuchs/Swift-GitHub).
 
 ## Development
 
