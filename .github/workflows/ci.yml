@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    container: swift:6.4.2-noble
+    timeout-minutes: 20
+    steps:
+      - run: apt-get update -q && apt-get install -q -y zlib1g-dev
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: swift --version && git --version
+      - name: Tests
+        run: swift test
+      - name: Documentation
+        run: bash Scripts/build-docs.sh
+
+  macos:
+    name: macOS and iOS
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: xcodebuild -version && swift --version && git --version
+      - name: Tests
+        run: swift test
+      - name: Tests on an iPhone simulator
+        run: bash Scripts/test-ios-simulator.sh
+      - name: Build for iOS devices
+        run: xcodebuild -scheme Swift-Git -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/ios" build -quiet
