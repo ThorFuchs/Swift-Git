@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    container: swift:6.4.2-noble
+    timeout-minutes: 20
+    steps:
+      - run: apt-get update -q && apt-get install -q -y zlib1g-dev
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: swift --version && git --version
+      - name: Tests
+        run: swift test
+      - name: Documentation
+        run: bash Scripts/build-docs.sh
+
+  macos:
+    name: macOS and iOS build
+    # The project's own Mac. It has to be registered for this repository. Before the repository becomes public, change
+    # this to the hosted `xcode-27`: a public pull request must not run on the project's Mac.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, ARM64, xcode27]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: xcodebuild -version && swift --version && git --version
+      - name: Tests
+        run: swift test --scratch-path "$RUNNER_TEMP/build"
+      - name: Build for iOS devices
+        run: xcodebuild -scheme Swift-Git -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/ios" build -quiet
